@@ -640,13 +640,13 @@ void TemplateInterpreterGenerator::generate_counter_overflow(Label& do_continue)
   __ b(do_continue);
 }
 
-// See if we've got enough room on the stack for locals plus overhead
-// below JavaThread::stack_overflow_limit(). If not, throw a StackOverflowError
-// without going through the signal handler, i.e., reserved and yellow zones
-// will not be made usable. The shadow zone must suffice to handle the
-// overflow.
-// The expression stack grows down incrementally, so the normal guard
-// page mechanism will work for that.
+// See if we've got enough room on the stack for locals plus overhead plus the
+// expression stack below JavaThread::stack_overflow_limit(). If not, throw a
+// StackOverflowError without going through the signal handler, i.e., reserved
+// and yellow zones will not be made usable. The shadow zone must suffice to
+// handle the overflow.
+// The expression stack size is included because the expression stack does
+// not grow down incrementally. The max required size is reserved upfront.
 //
 // NOTE: Since the additional locals are also always pushed (wasn't
 // obvious in generate_method_entry) so the guard should work for them
@@ -688,7 +688,7 @@ void TemplateInterpreterGenerator::generate_stack_overflow_check(void) {
   // compute rsp as if this were going to be the last frame on
   // the stack before the red zone
 
-  // locals + overhead, in bytes
+  // locals + overhead + max_stack, in bytes
   __ mov(r0, overhead_size);
   __ add(r0, r0, r3, Assembler::LSL, Interpreter::logStackElementSize);  // 2 slots per parameter.
 
@@ -840,14 +840,7 @@ void TemplateInterpreterGenerator::generate_fixed_frame(bool native_call) {
   // leave last_sp as null
   __ stp(zr, r13, Address(sp, 8 * wordSize));
 
-  // Move SP out of the way
-  if (! native_call) {
-    __ ldr(rscratch1, Address(rmethod, Method::const_offset()));
-    __ ldrh(rscratch1, Address(rscratch1, ConstMethod::max_stack_offset()));
-    __ add(rscratch1, rscratch1, frame::interpreter_frame_monitor_size() + 2);
-    __ sub(rscratch1, sp, rscratch1, ext::uxtw, 3);
-    __ andr(sp, rscratch1, -16);
-  }
+  // Leave SP at the header until `bang_stack_shadow_pages()` probes the shadow space.
 }
 
 // End of helpers
@@ -1064,16 +1057,47 @@ address TemplateInterpreterGenerator::generate_CRC32C_updateBytes_entry(Abstract
 }
 
 void TemplateInterpreterGenerator::bang_stack_shadow_pages(bool native_call) {
-  // Bang each page in the shadow zone. We can't assume it's been done for
-  // an interpreter frame with greater than a page of locals, so each page
-  // needs to be checked.  Only true for non-native.
-  const int n_shadow_pages = (int)(StackOverflow::stack_shadow_zone_size() / os::vm_page_size());
-  const int start_page = native_call ? n_shadow_pages : 1;
+  const int shadow_zone_size = checked_cast<int>(StackOverflow::stack_shadow_zone_size());
   const int page_size = os::vm_page_size();
-  for (int pages = start_page; pages <= n_shadow_pages ; pages++) {
-    __ sub(rscratch2, sp, pages*page_size);
+  const int n_shadow_pages = shadow_zone_size / page_size;
+
+  if (native_call) {
+    __ sub(rscratch2, sp, n_shadow_pages*page_size);
     __ str(zr, Address(rscratch2));
+    return;
   }
+
+  // Reconstruct the prospective SP.
+  Register prospective_sp = r1;
+  __ ldr(rscratch1, Address(rmethod, Method::const_offset()));
+  __ ldrh(rscratch1, Address(rscratch1, ConstMethod::max_stack_offset()));
+  __ add(rscratch1, rscratch1, frame::interpreter_frame_monitor_size() + 2);
+  __ sub(rscratch1, sp, rscratch1, ext::uxtw, 3);
+  __ andr(prospective_sp, rscratch1, -16);
+
+  Label L_loop;
+  Register probing_addr = r2;
+  __ mov(probing_addr, sp);
+
+  // Set r3 to the lowest probe address (prospective_sp - shadow_size).
+  Register lowest_probing_addr = r3;
+  __ sub(lowest_probing_addr, prospective_sp, shadow_zone_size);
+
+  // Align the pointer in `probing_addr` so we have an integral number of pages
+  // between `probing_addr` and `lowest_probing_addr`.
+  __ sub(probing_addr, probing_addr, lowest_probing_addr);  // probing_addr = start - end
+  __ add(probing_addr, probing_addr, page_size - 1);        // probing_addr += page_size-1
+  __ andr(probing_addr, probing_addr, -page_size);          // probing_addr &= -page_size
+  __ add(probing_addr, lowest_probing_addr, probing_addr);  // probing_addr = end + probing_addr
+
+  __ bind(L_loop);
+  __ sub(probing_addr, probing_addr, page_size);
+  __ str(zr, Address(probing_addr));
+  __ cmp(probing_addr, lowest_probing_addr);
+  __ br(Assembler::HI, L_loop);
+
+  // Commit the prospective SP, now that we have validated the stack headroom.
+  __ mov(sp, prospective_sp);
 }
 
 
@@ -1511,24 +1535,24 @@ address TemplateInterpreterGenerator::generate_normal_entry(bool synchronized) {
   // rscratch1: sender sp
   address entry_point = __ pc();
 
-  const Address constMethod(rmethod, Method::const_offset());
   const Address access_flags(rmethod, Method::access_flags_offset());
-  const Address size_of_parameters(r3,
-                                   ConstMethod::size_of_parameters_offset());
-  const Address size_of_locals(r3, ConstMethod::size_of_locals_offset());
 
   // get parameter size (always needed)
   // need to load the const method first
-  __ ldr(r3, constMethod);
-  __ load_unsigned_short(r2, size_of_parameters);
+  __ ldr(r5, Address(rmethod, Method::const_offset()));
 
   // r2: size of parameters
+  __ load_unsigned_short(r2, Address(r5, ConstMethod::size_of_parameters_offset()));
+  __ load_unsigned_short(r3, Address(r5, ConstMethod::size_of_locals_offset())); // get size of locals in words
+  __ load_unsigned_short(rscratch1, Address(r5, ConstMethod::max_stack_offset()));
+  __ sub(r5, r3, r2); // r5 = no. of additional locals
 
-  __ load_unsigned_short(r3, size_of_locals); // get size of locals in words
-  __ sub(r3, r3, r2); // r3 = no. of additional locals
+  __ add(r3, r5, rscratch1);  // r3 = no. of additional locals + max expression stack size
 
-  // see if we've got enough room on the stack for locals plus overhead.
+  // see if we've got enough room on the stack for locals plus overhead and max_stack.
   generate_stack_overflow_check();
+
+  __ mov(r3, r5); // r3 = no. of additional locals
 
   // compute beginning of parameters (rlocals)
   __ add(rlocals, esp, r2, ext::uxtx, 3);
